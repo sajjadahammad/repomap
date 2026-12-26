@@ -52,7 +52,11 @@ impl Workspace {
             .strip_prefix(&self.root)
             .map_err(|_| CtxError::OutsideWorkspace(input.into()))?;
         let rel = to_slash(rel);
-        if secrets::is_secret(&rel) {
+        // Judge both the name that was asked for and what it points to, so
+        // that a symlink can disguise neither.
+        let asked = joined.strip_prefix(&self.root).map(to_slash);
+        let blocked = |p: &str| secrets::is_secret(p) || is_protected(p);
+        if blocked(&rel) || asked.is_ok_and(|a| blocked(&a)) {
             return Err(CtxError::Blocked(input.into()));
         }
         if !canonical.is_file() {
@@ -69,11 +73,7 @@ impl Workspace {
         if rel.is_empty() || !path.components().all(|c| matches!(c, Component::Normal(_))) {
             return Err(CtxError::OutsideWorkspace(rel.into()));
         }
-        let protected = path.components().any(|c| {
-            let name = c.as_os_str().to_string_lossy().to_ascii_lowercase();
-            name == ".git" || name == STATE_DIR
-        });
-        if protected {
+        if is_protected(rel) {
             return Err(CtxError::Blocked(rel.into()));
         }
         let target = self.root.join(path);
@@ -86,9 +86,12 @@ impl Workspace {
             // `symlink_metadata` so that a dangling symlink counts as existing.
             .find(|p| p.symlink_metadata().is_ok())
             .unwrap_or(&self.root);
-        match ancestor.canonicalize() {
-            Ok(real) if real.starts_with(&self.root) => Ok(target),
-            _ => Err(CtxError::OutsideWorkspace(rel.into())),
+        let real = ancestor.canonicalize().ok();
+        match real.as_ref().and_then(|r| r.strip_prefix(&self.root).ok()) {
+            // A symlinked directory may lead into `.git` under another name.
+            Some(real) if is_protected(&to_slash(real)) => Err(CtxError::Blocked(rel.into())),
+            Some(_) => Ok(target),
+            None => Err(CtxError::OutsideWorkspace(rel.into())),
         }
     }
 
@@ -131,6 +134,13 @@ impl Workspace {
         }
         false
     }
+}
+
+/// Version control and tool metadata: never shown (it can hold credentials) and
+/// never written (hooks and config can execute code).
+fn is_protected(rel: &str) -> bool {
+    rel.split('/')
+        .any(|part| part.eq_ignore_ascii_case(".git") || part.eq_ignore_ascii_case(STATE_DIR))
 }
 
 /// `/`-separated form of a relative path, identical on every platform.
@@ -182,5 +192,25 @@ mod tests {
         std::os::unix::fs::symlink(outside.path(), ws.root().join("link")).unwrap();
         assert!(ws.resolve_write_target("link/f.ts").is_err());
         assert!(ws.resolve_file("link/f.ts").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_metadata_is_off_limits_even_through_symlinks() {
+        use std::os::unix::fs::symlink;
+        let (_d, ws) = ws();
+        std::fs::create_dir_all(ws.root().join(".git/hooks")).unwrap();
+        std::fs::write(ws.root().join(".git/config"), "url = https://u:tok@h").unwrap();
+        symlink(".git/hooks", ws.root().join("link")).unwrap();
+        symlink(".git/config", ws.root().join("conf.txt")).unwrap();
+        symlink("src/a.ts", ws.root().join("prod.env")).unwrap();
+        for path in ["link/pre-commit", "link/new/x", ".GIT/config"] {
+            let e = ws.resolve_write_target(path).unwrap_err();
+            assert_eq!(e.code(), "blocked_path", "{path}");
+        }
+        for path in [".git/config", "conf.txt", "src/../.git/config", "prod.env"] {
+            let e = ws.resolve_file(path).unwrap_err();
+            assert_eq!(e.code(), "blocked_path", "{path}");
+        }
     }
 }

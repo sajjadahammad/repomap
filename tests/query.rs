@@ -143,12 +143,16 @@ fn bundle_mixes_full_code_and_skeletons() {
 #[test]
 fn paths_are_sandboxed_and_secrets_blocked() {
     let repo = Repo::typescript();
+    repo.write("prod.env", "TOKEN=1");
+    repo.write(".git/config", "url = https://u:tok@h");
     let outside = tempfile::NamedTempFile::new().unwrap();
     let outside = outside.path().to_str().unwrap();
     for (entry, want) in [
         ("../../etc/passwd", "outside_workspace"),
         (outside, "outside_workspace"),
         (".env", "blocked_path"),
+        ("prod.env", "blocked_path"),
+        (".git/config", "blocked_path"),
         ("src/missing.ts", "not_found"),
     ] {
         let (value, code) = repo.run(&["bundle", "--entry", entry]);

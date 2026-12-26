@@ -87,8 +87,9 @@ ignores itself in git and is safe to delete.
   stderr says so when a parent directory is already indexed.
 - **A patch stays applied when checks fail** unless `--rollback-on-fail` is set.
   Rollback restores patched files only, not side effects of the command.
-- **Secret files are skipped by name** (`.env*`, `*.pem`, `*.key`, ...). Secrets
-  hard-coded in source files are not detected.
+- **Secret files are skipped by name** (`.env*`, `*.env`, `*.pem`, `*.key`,
+  `*.tfvars`, `.git-credentials`, ...), and nothing inside `.git` can be read or
+  patched. Secrets hard-coded in source files are not detected.
 
 ## Development
 
