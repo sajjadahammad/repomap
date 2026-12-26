@@ -17,12 +17,12 @@ pub fn find(lang: Lang, src: &str, name: &str) -> Vec<Occurrence> {
     };
     let mut out = Vec::new();
     ast::walk(tree.root_node(), |node| {
-        let is_identifier = node.child_count() == 0 && node.kind().ends_with("identifier");
+        let is_identifier = node.child_count() == 0 && is_identifier_kind(node.kind());
         if is_identifier && &src[node.byte_range()] == name {
             out.push(Occurrence {
                 line: node.start_position().row as u32 + 1,
                 col: node.start_position().column as u32 + 1,
-                kind: classify(node),
+                kind: classify(node, src),
             });
         }
         true
@@ -30,7 +30,12 @@ pub fn find(lang: Lang, src: &str, name: &str) -> Vec<Occurrence> {
     out
 }
 
-fn classify(node: Node) -> &'static str {
+fn is_identifier_kind(kind: &str) -> bool {
+    // The second form is `{ name }` in a JavaScript destructuring pattern.
+    kind.ends_with("identifier") || kind == "shorthand_property_identifier_pattern"
+}
+
+fn classify(node: Node, src: &str) -> &'static str {
     let Some(parent) = node.parent() else {
         return "reference";
     };
@@ -66,10 +71,23 @@ fn classify(node: Node) -> &'static str {
             | "import_statement"
             | "import_from_statement"
             | "import_declaration" => return "import",
+            // `const { name } = require("./module")`
+            "variable_declarator" if a.id() != parent.id() && binds_module(a, node, src) => {
+                return "import";
+            }
             _ => ancestor = a.parent(),
         }
     }
     "reference"
+}
+
+/// Whether `node` is on the left of a declarator that loads a module.
+fn binds_module(declarator: Node, node: Node, src: &str) -> bool {
+    declarator.child_by_field_name("value").is_some_and(|v| {
+        let text = &src[v.byte_range()];
+        node.end_byte() <= v.start_byte()
+            && (text.starts_with("require(") || text.starts_with("await import("))
+    })
 }
 
 fn is_field(parent: Node, field: &str, child: Node) -> bool {
@@ -86,6 +104,7 @@ fn declares(kind: &str) -> bool {
         "_declarator",
         "_spec",
         "_signature",
+        "_elem",
     ]
     .iter()
     .any(|suffix| kind.ends_with(suffix))

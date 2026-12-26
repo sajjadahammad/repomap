@@ -105,10 +105,13 @@ impl<'a> Resolver<'a> {
                 self.tsconfigs.insert(dir, config);
             }
             "go.mod" => {
-                let module = text.lines().find_map(|l| l.trim().strip_prefix("module "));
+                let module = text.lines().find_map(|l| {
+                    let mut words = l.split("//").next()?.split_whitespace();
+                    (words.next() == Some("module")).then(|| words.next())?
+                });
                 if let Some(module) = module {
                     self.go_modules
-                        .push((module.trim().trim_matches('"').into(), dir));
+                        .push((module.trim_matches(['"', '`']).into(), dir));
                     self.go_modules
                         .sort_by_key(|(m, _)| std::cmp::Reverse(m.len()));
                 }
@@ -482,7 +485,7 @@ mod tests {
         );
         check(
             &["main.go", "util/a.go", "util/b.go", "util/b_test.go"],
-            &[("go.mod", "module example.com/app\n")],
+            &[("go.mod", "// x\nmodule example.com/app // main\n")],
             &[
                 ("main.go", "example.com/app/util", "util/a.go,util/b.go"),
                 ("main.go", "example.com/apple", ""),

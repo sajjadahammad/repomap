@@ -8,6 +8,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::commands::{bundle, index, map, symbol, verify};
 use crate::error::{CtxError, Result};
+use crate::index::Index;
 use crate::mcp;
 use crate::output::{Output, envelope, print_line};
 use crate::workspace::{DEFAULT_MAX_FILE_BYTES, Workspace};
@@ -98,11 +99,12 @@ pub fn run() -> u8 {
 /// `None` means the command already produced its own output (the MCP server).
 fn dispatch(cli: &Cli) -> Result<Option<Output>> {
     let ws = Workspace::open(&cli.global.root, cli.global.max_file_bytes)?;
+    let recover = |run: &dyn Fn() -> Result<Output>| Index::with_recovery(&ws, run);
     match &cli.command {
-        Command::Map(args) => map::run(&ws, args),
-        Command::Symbol(command) => symbol::run(&ws, command),
-        Command::Bundle(args) => bundle::run(&ws, args),
-        Command::Index { command } => index::run(&ws, command.as_ref()),
+        Command::Map(args) => recover(&|| map::run(&ws, args)),
+        Command::Symbol(command) => recover(&|| symbol::run(&ws, command)),
+        Command::Bundle(args) => recover(&|| bundle::run(&ws, args)),
+        Command::Index { command } => recover(&|| index::run(&ws, command.as_ref())),
         Command::Verify(args) => verify::run_cli(&ws, args),
         Command::Mcp(args) => {
             mcp::serve(&ws, args)?;

@@ -223,3 +223,102 @@ fn outline_indents_members() {
     let facts = Lang::Python.analyze("class A:\n    def b(self): pass\n");
     assert_eq!(outline(&facts.symbols), "1 class A\n  2 def b(self)");
 }
+
+#[test]
+fn javascript_inline_commonjs_exports() {
+    let object = Lang::JavaScript.analyze(
+        "function a() {}\nmodule.exports = {\n  load: function (id) {},\n  save() {},\n  Repo: class { find() {} },\n  b: a,\n  port: 3,\n};\n",
+    );
+    assert_eq!(
+        exported(&object.symbols),
+        [
+            "function a()",
+            "load: function (id)",
+            "save()",
+            "Repo: class",
+            "find()"
+        ]
+    );
+    let names = |src: &str| -> Vec<String> {
+        let symbols = Lang::JavaScript.analyze(src).symbols;
+        assert!(symbols.iter().all(|s| s.exported), "{src}");
+        symbols.iter().map(|s| s.qualified()).collect()
+    };
+    assert_eq!(names("module.exports = function build() {}"), ["build"]);
+    assert_eq!(names("module.exports = () => {}"), ["default"]);
+    assert_eq!(
+        names("exports = module.exports = class Repo { find() {} }"),
+        ["Repo", "Repo.find"]
+    );
+    assert_eq!(
+        names("export default class { run() {} }"),
+        ["default", "default.run"]
+    );
+}
+
+#[test]
+fn refs_see_destructuring() {
+    let src = "const { load } = require('./u');\nconst { load: x } = await import('./u');\nfunction f({ load }) { return load; }\nconst { load } = obj;\n";
+    let kinds: Vec<_> = refs::find(Lang::JavaScript, src, "load")
+        .into_iter()
+        .map(|o| (o.line, o.kind))
+        .collect();
+    let want = [
+        (1, "import"),
+        (2, "import"),
+        (3, "reference"),
+        (3, "reference"),
+        (4, "reference"),
+    ];
+    assert_eq!(kinds, want);
+}
+
+#[test]
+fn python_computed_dunder_all() {
+    let body = "def foo(): pass\ndef bar(): pass\ndef _baz(): pass\n";
+    let public = |all: &str| -> Vec<String> {
+        let symbols = Lang::Python.analyze(&format!("{all}\n{body}")).symbols;
+        symbols
+            .into_iter()
+            .filter(|s| s.exported)
+            .map(|s| s.name)
+            .collect()
+    };
+    assert_eq!(public("__all__ = ['foo'] + x.__all__"), ["foo", "bar"]);
+    assert_eq!(public("__all__ = list(names)"), ["foo", "bar"]);
+    assert_eq!(public("__all__ = ['foo'] + ['_baz']"), ["foo", "_baz"]);
+    assert_eq!(
+        public("__all__ = ['foo']\n__all__ += ['bar']"),
+        ["foo", "bar"]
+    );
+    assert_eq!(
+        public("__all__ = ['foo']\n__all__.append('_baz')"),
+        ["foo", "_baz"]
+    );
+    assert_eq!(public("__all__ = ()"), Vec::<String>::new());
+}
+
+#[test]
+fn go_interface_methods_and_multiple_names() {
+    let facts = Lang::Go.analyze(
+        "package x\ntype Store interface {\n\t// Get gets.\n\tGet(id string) (int, error)\n\tclose()\n\tio.Reader\n}\nvar A, B = 1, 2\nconst c, D = 1, 2\n",
+    );
+    assert_eq!(
+        exported(&facts.symbols),
+        [
+            "type Store interface",
+            "Get(id string) (int, error)",
+            "var A, B = 1, 2",
+            "var A, B = 1, 2",
+            "const c, D = 1, 2",
+        ]
+    );
+    let get = facts.symbols.iter().find(|s| s.name == "Get").unwrap();
+    assert_eq!(
+        (get.qualified().as_str(), get.doc.as_deref()),
+        ("Store.Get", Some("Get gets."))
+    );
+    assert!(
+        facts.symbols.iter().any(|s| s.name == "B") && facts.symbols.iter().any(|s| s.name == "D")
+    );
+}

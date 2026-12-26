@@ -73,7 +73,14 @@ fn specs(ex: &mut Extractor, decl: Node, keyword: &str) {
     }
     let single = specs.len() == 1;
     for spec in specs {
-        let Some(name) = ex.field_text(spec, "name") else {
+        // `var a, b = 1, 2` has several names; the commas share the field.
+        let mut cursor = spec.walk();
+        let names: Vec<&str> = spec
+            .children_by_field_name("name", &mut cursor)
+            .filter(|n| n.is_named())
+            .map(|n| ex.text(n))
+            .collect();
+        let Some(&name) = names.first() else {
             continue;
         };
         let ty = spec.child_by_field_name("type");
@@ -94,15 +101,46 @@ fn specs(ex: &mut Extractor, decl: Node, keyword: &str) {
         let docs = doc(ex, spec).or_else(|| single.then(|| doc(ex, decl)).flatten());
         let first = start_line(if single { decl } else { spec });
         let range = (first, end_line(if single { decl } else { spec }));
-        ex.push(
-            name,
-            kind,
-            Scope::TOP,
-            is_exported(name),
-            signature,
-            docs,
-            range,
-        );
+        for name in names {
+            ex.push(
+                name,
+                kind,
+                Scope::TOP,
+                is_exported(name),
+                signature.clone(),
+                docs.clone(),
+                range,
+            );
+        }
+        if let ("interface", Some(ty)) = (kind, ty) {
+            interface_methods(ex, ty, name);
+        }
+    }
+}
+
+fn interface_methods(ex: &mut Extractor, interface: Node, owner: &str) {
+    let scope = Scope {
+        parent: Some(owner),
+        depth: 1,
+        exported: is_exported(owner),
+    };
+    for m in children(interface) {
+        if m.kind() != "method_elem" {
+            continue;
+        }
+        if let Some(name) = ex.field_text(m, "name") {
+            let signature = ex.signature(m.start_byte(), m.end_byte());
+            let exported = is_exported(name);
+            ex.push(
+                name,
+                "method",
+                scope,
+                exported,
+                signature,
+                doc(ex, m),
+                lines(m),
+            );
+        }
     }
 }
 

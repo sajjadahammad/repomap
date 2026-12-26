@@ -43,11 +43,11 @@ fn statement(
         }
         "class_declaration" | "abstract_class_declaration" => {
             declare(ex, node, outer, "class", scope, exported);
-            members(ex, node, scope, exported);
+            members(ex, node, declared_name(ex, node), scope, exported);
         }
         "interface_declaration" => {
             declare(ex, node, outer, "interface", scope, exported);
-            members(ex, node, scope, exported);
+            members(ex, node, declared_name(ex, node), scope, exported);
         }
         "type_alias_declaration" => declare(ex, node, outer, "type", scope, exported),
         "enum_declaration" => declare(ex, node, outer, "enum", scope, exported),
@@ -106,6 +106,9 @@ fn export(ex: &mut Extractor, node: Node, scope: Scope, late: &mut HashSet<Strin
             late.insert(ex.text(value).to_string());
             return;
         }
+        if value.kind() == "class" {
+            return inline_export(ex, "default", value, node, scope);
+        }
         let end = value
             .child_by_field_name("body")
             .map_or(value.end_byte(), |b| b.start_byte());
@@ -128,7 +131,7 @@ fn export(ex: &mut Extractor, node: Node, scope: Scope, late: &mut HashSet<Strin
 }
 
 fn declare(ex: &mut Extractor, node: Node, outer: Node, kind: &str, scope: Scope, exported: bool) {
-    let name = ex.field_text(node, "name").unwrap_or("default");
+    let name = declared_name(ex, node);
     let end = node
         .child_by_field_name("body")
         .map_or(node.end_byte(), |b| b.start_byte());
@@ -142,6 +145,11 @@ fn declare(ex: &mut Extractor, node: Node, outer: Node, kind: &str, scope: Scope
         doc(ex, outer),
         lines(outer),
     );
+}
+
+/// `export default class {}` has no name of its own.
+fn declared_name<'s>(ex: &Extractor<'s>, node: Node) -> &'s str {
+    ex.field_text(node, "name").unwrap_or("default")
 }
 
 /// Decorators can span many lines and are not part of the signature.
@@ -211,11 +219,8 @@ fn is_function(node: Node) -> bool {
     )
 }
 
-fn members(ex: &mut Extractor, owner: Node, scope: Scope, exported: bool) {
-    let (Some(name), Some(body)) = (
-        ex.field_text(owner, "name"),
-        owner.child_by_field_name("body"),
-    ) else {
+fn members(ex: &mut Extractor, owner: Node, name: &str, scope: Scope, exported: bool) {
+    let Some(body) = owner.child_by_field_name("body") else {
         return;
     };
     let inner = Scope {
@@ -273,19 +278,43 @@ fn commonjs(
     ) else {
         return;
     };
+    if left == "exports" && right.kind() == "assignment_expression" {
+        return commonjs(ex, right, stmt, scope, late); // exports = module.exports = ...
+    }
     if left == "module.exports" {
         match right.kind() {
+            _ if is_function(right) || right.kind() == "class" => {
+                let name = ex.field_text(right, "name").unwrap_or("default");
+                inline_export(ex, name, right, stmt, scope);
+            }
             "identifier" => {
                 late.insert(ex.text(right).to_string());
             }
             "object" => {
                 for entry in children(right) {
-                    let name = match entry.kind() {
-                        "shorthand_property_identifier" => Some(ex.text(entry)),
-                        "pair" => ex.field_text(entry, "value"),
-                        _ => None,
-                    };
-                    late.extend(name.map(str::to_string));
+                    match entry.kind() {
+                        "shorthand_property_identifier" => {
+                            late.insert(ex.text(entry).to_string());
+                        }
+                        "method_definition" => {
+                            if let Some(name) = ex.field_text(entry, "name") {
+                                inline_export(ex, name, entry, entry, scope);
+                            }
+                        }
+                        "pair" => {
+                            let Some(value) = entry.child_by_field_name("value") else {
+                                continue;
+                            };
+                            let key = ex.field_text(entry, "key").unwrap_or("default");
+                            if value.kind() == "identifier" {
+                                late.insert(ex.text(value).to_string());
+                            } else if is_function(value) || value.kind() == "class" {
+                                let key = key.trim_matches(['"', '\'']);
+                                inline_export(ex, key, value, entry, scope);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
             }
             _ => {}
@@ -303,24 +332,34 @@ fn commonjs(
         late.insert(name.to_string());
         return;
     }
-    let end = right
+    inline_export(ex, name, right, stmt, scope);
+}
+
+/// A value defined right where it is exported. `outer` is the statement or
+/// object entry that stands for the declaration.
+fn inline_export(ex: &mut Extractor, name: &str, value: Node, outer: Node, scope: Scope) {
+    let end = value
         .child_by_field_name("body")
-        .map_or(right.start_byte(), |b| b.start_byte());
-    let kind = if is_function(right) {
-        "function"
-    } else {
-        "const"
+        .map_or(value.start_byte(), |b| b.start_byte());
+    let kind = match value.kind() {
+        "class" => "class",
+        "method_definition" => "function",
+        _ if is_function(value) => "function",
+        _ => "const",
     };
-    let signature = ex.signature(stmt.start_byte(), end);
+    let signature = ex.signature(outer.start_byte(), end);
     ex.push(
         name,
         kind,
         scope,
         true,
         signature,
-        doc(ex, stmt),
-        lines(stmt),
+        doc(ex, outer),
+        lines(outer),
     );
+    if kind == "class" {
+        members(ex, value, name, scope, true);
+    }
 }
 
 fn doc(ex: &Extractor, node: Node) -> Option<String> {

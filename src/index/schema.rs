@@ -1,7 +1,7 @@
 //! SQLite schema. Bump `VERSION` whenever the tables *or* the extraction
 //! logic change; a mismatch discards and rebuilds the cache.
 
-pub const VERSION: i64 = 1;
+pub const VERSION: i64 = 2;
 
 pub const CREATE: &str = r#"
 CREATE TABLE meta (

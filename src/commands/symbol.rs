@@ -82,6 +82,16 @@ fn split_name(input: &str) -> Result<(Option<&str>, &str)> {
     Ok((owner.filter(|o| !o.is_empty()), name))
 }
 
+/// Whether `owner` names the module or package that `path` implements, as in
+/// `conf::go` for a free function in `conf.rs` or `conf/mod.rs`.
+fn is_module(owner: &str, path: &str) -> bool {
+    let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+    let stem = file.split('.').next().unwrap_or(file);
+    matches!(owner, "crate" | "self" | "super")
+        || stem == owner
+        || dir.rsplit('/').next() == Some(owner)
+}
+
 #[derive(Serialize)]
 struct Definition<'a> {
     path: &'a str,
@@ -99,7 +109,11 @@ pub fn def(ws: &Workspace, args: &NameArgs) -> Result<Output> {
     let mut budget = Budget::new(args.max_tokens)?;
     let (owner, name) = split_name(&args.name)?;
     let index = Index::synced(ws)?;
-    let found = index.definitions(name, owner)?;
+    let mut found = index.definitions(name, owner)?;
+    if let (true, Some(owner)) = (found.is_empty(), owner) {
+        found = index.definitions(name, None)?;
+        found.retain(|d| d.symbol.parent.is_none() && is_module(owner, &d.path));
+    }
     if found.is_empty() {
         return Err(not_found(&index, &args.name, name)?);
     }
@@ -241,9 +255,15 @@ pub fn slice(ws: &Workspace, args: &SliceArgs) -> Result<Output> {
     let lang = Lang::from_path(&path)
         .ok_or_else(|| CtxError::InvalidArgs(format!("unsupported language: {path}")))?;
     let mut symbols = lang.analyze(&text).symbols;
-    symbols.retain(|s| {
-        s.name == name && s.kind != "impl" && owner.is_none_or(|o| s.parent.as_deref() == Some(o))
-    });
+    symbols.retain(|s| s.name == name && s.kind != "impl");
+    if let Some(owner) = owner {
+        let member = |s: &Symbol| s.parent.as_deref() == Some(owner);
+        if symbols.iter().any(member) {
+            symbols.retain(member);
+        } else {
+            symbols.retain(|s| s.parent.is_none() && is_module(owner, &path));
+        }
+    }
     if symbols.is_empty() {
         return Err(CtxError::NotFound(format!(
             "symbol not found in {path}: {}",
@@ -306,5 +326,14 @@ mod tests {
         assert_eq!(split_name("User.load").unwrap(), (Some("User"), "load"));
         assert_eq!(split_name("a::User::load").unwrap(), (Some("User"), "load"));
         assert!(split_name("User.").is_err());
+    }
+
+    #[test]
+    fn recognises_module_owners() {
+        for path in ["src/conf.rs", "src/conf/mod.rs", "conf.py", "pkg/conf/a.go"] {
+            assert!(super::is_module("conf", path), "{path}");
+        }
+        assert!(!super::is_module("conf", "conf/sub/a.rs"));
+        assert!(!super::is_module("conf", "src/config.rs"));
     }
 }

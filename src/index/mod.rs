@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
-use crate::error::Result;
+use crate::error::{CtxError, Result};
 use crate::workspace::{STATE_DIR, Workspace};
 
 pub use query::{FileRow, Located, Table};
@@ -25,31 +25,59 @@ pub struct Index {
 impl Index {
     /// Open the index and bring it up to date with the files on disk.
     pub fn synced(ws: &Workspace) -> Result<Self> {
+        Ok(Self::synced_with_stats(ws)?.0)
+    }
+
+    pub fn synced_with_stats(ws: &Workspace) -> Result<(Self, SyncStats)> {
         let mut index = Self::open(ws)?;
-        index.sync(ws)?;
-        Ok(index)
+        match index.sync(ws) {
+            // An up-to-date index on a read-only disk is still usable; only a
+            // stale one has to be replaced by a temporary one.
+            Err(CtxError::Sqlite(e)) if is_unwritable(&e) && index.location.is_some() => {
+                index = Self::in_memory()?;
+                let stats = index.sync(ws)?;
+                Ok((index, stats))
+            }
+            other => Ok((index, other?)),
+        }
+    }
+
+    fn in_memory() -> Result<Self> {
+        eprintln!("ctxctl: cannot write {STATE_DIR}/, using a temporary in-memory index");
+        Ok(Self {
+            conn: configure(Connection::open_in_memory()?)?,
+            location: None,
+        })
     }
 
     pub fn open(ws: &Workspace) -> Result<Self> {
         let Some(path) = prepare_state_dir(ws.root()) else {
-            eprintln!("ctxctl: cannot write {STATE_DIR}/, using a temporary in-memory index");
-            return Ok(Self {
-                conn: configure(Connection::open_in_memory()?)?,
-                location: None,
-            });
+            return Self::in_memory();
         };
-        let conn = match Connection::open(&path).and_then(configure) {
-            Err(e) if is_corrupt(&e) => {
-                eprintln!("ctxctl: index is corrupt, rebuilding");
-                remove_database(&path);
-                configure(Connection::open(&path)?)?
+        match Connection::open(&path).and_then(configure) {
+            Ok(conn) => Ok(Self {
+                conn,
+                location: Some(path),
+            }),
+            Err(e) if is_unwritable(&e) => Self::in_memory(),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Run a read-only operation; if it trips over a damaged index, delete the
+    /// index and run it once more. Damage can surface at any point, because
+    /// SQLite only checks the pages it touches.
+    pub fn with_recovery<T>(ws: &Workspace, run: impl Fn() -> Result<T>) -> Result<T> {
+        match run() {
+            Err(CtxError::Sqlite(e)) if is_corrupt(&e) => {
+                eprintln!("ctxctl: index is damaged ({e}), rebuilding");
+                if let Some(path) = prepare_state_dir(ws.root()) {
+                    remove_database(&path);
+                }
+                run()
             }
-            other => other?,
-        };
-        Ok(Self {
-            conn,
-            location: Some(path),
-        })
+            other => other,
+        }
     }
 
     /// Size on disk, including the write-ahead log that holds recent changes.
@@ -126,9 +154,22 @@ fn recreate(conn: &Connection, force: bool) -> rusqlite::Result<()> {
 }
 
 fn is_corrupt(e: &rusqlite::Error) -> bool {
-    matches!(
+    let by_code = matches!(
         e.sqlite_error_code(),
         Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    );
+    // Damage to the schema or the FTS tables surfaces as a generic error.
+    let text = e.to_string();
+    by_code
+        || ["vtable constructor failed", "no such table", "malformed"]
+            .iter()
+            .any(|m| text.contains(m))
+}
+
+fn is_unwritable(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(ErrorCode::ReadOnly | ErrorCode::CannotOpen | ErrorCode::PermissionDenied)
     )
 }
 

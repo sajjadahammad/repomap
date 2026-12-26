@@ -29,8 +29,7 @@ pub fn run(ws: &Workspace, command: Option<&IndexCommand>) -> Result<Output> {
             (index, "synced", json!(stats))
         }
         None => {
-            let mut index = Index::open(ws)?;
-            let stats = index.sync(ws)?;
+            let (index, stats) = Index::synced_with_stats(ws)?;
             (index, "synced", json!(stats))
         }
     };

@@ -182,8 +182,11 @@ impl Index {
         }
         let scores = git::recency(ws.root());
         if let Some(stamp) = &stamp {
-            self.set_meta("git_recency", &serde_json::to_string(&scores)?)?;
-            self.set_meta("git_head", stamp)?;
+            // Only a cache: on a read-only index it is recomputed every time.
+            let json = serde_json::to_string(&scores)?;
+            let _ = self
+                .set_meta("git_recency", &json)
+                .and_then(|()| self.set_meta("git_head", stamp));
         }
         Ok(scores)
     }

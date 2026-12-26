@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::commands::{bundle, map, symbol, verify};
 use crate::error::{CtxError, Result};
+use crate::index::Index;
 use crate::output::Output;
 use crate::workspace::Workspace;
 
@@ -20,11 +21,11 @@ pub fn exists(name: &str, read_only: bool) -> bool {
 
 pub fn call(ws: &Workspace, name: &str, mut args: Value) -> Result<Output> {
     match name {
-        "map" => map::run(ws, &parse(args)?),
-        "symbol_def" => symbol::def(ws, &parse(args)?),
-        "symbol_refs" => symbol::refs(ws, &parse(args)?),
-        "symbol_slice" => symbol::slice(ws, &parse(args)?),
-        "bundle" => bundle::run(ws, &parse(args)?),
+        "map" => query(ws, args, map::run),
+        "symbol_def" => query(ws, args, symbol::def),
+        "symbol_refs" => query(ws, args, symbol::refs),
+        "symbol_slice" => query(ws, args, symbol::slice),
+        "bundle" => query(ws, args, bundle::run),
         "verify" => {
             // Taken out by hand: serde cannot reject unknown fields, such as a
             // misspelled `rollback_on_fail`, through a flattened struct.
@@ -34,6 +35,15 @@ pub fn call(ws: &Workspace, name: &str, mut args: Value) -> Result<Output> {
         }
         _ => Err(CtxError::InvalidArgs(format!("unknown tool: {name}"))),
     }
+}
+
+fn query<T: DeserializeOwned>(
+    ws: &Workspace,
+    args: Value,
+    run: impl Fn(&Workspace, &T) -> Result<Output>,
+) -> Result<Output> {
+    let args = parse(args)?;
+    Index::with_recovery(ws, || run(ws, &args))
 }
 
 fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {

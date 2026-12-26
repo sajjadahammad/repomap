@@ -10,17 +10,45 @@ pub fn extract(ex: &mut Extractor, root: Node) {
     if let Some(all) = all {
         for s in &mut ex.symbols {
             let owner = s.parent.as_deref().unwrap_or(&s.name);
-            s.exported = all.contains(owner) && (s.parent.is_none() || is_public(&s.name));
+            let listed = all.names.contains(owner) && (s.parent.is_none() || is_public(&s.name));
+            s.exported = listed || (all.open && s.exported);
         }
     }
     imports(ex, root);
+}
+
+/// What a module's `__all__` says.
+#[derive(Default)]
+struct All {
+    names: HashSet<String>,
+    /// Part of it is computed, so names it does not list may be public too.
+    open: bool,
+}
+
+impl All {
+    /// Collect the names in a literal; anything else marks the list as open.
+    fn read(&mut self, ex: &Extractor, value: Node) {
+        match value.kind() {
+            "string" => {
+                let name = ex.text(value).trim_matches(['"', '\'']);
+                self.names.insert(name.to_string());
+            }
+            "list" | "tuple" | "parenthesized_expression" | "binary_operator" | "argument_list" => {
+                for child in children(value) {
+                    self.read(ex, child);
+                }
+            }
+            "comment" => {}
+            _ => self.open = true,
+        }
+    }
 }
 
 fn is_public(name: &str) -> bool {
     !name.starts_with('_') || name == "__init__" || name == "__call__"
 }
 
-fn block(ex: &mut Extractor, container: Node, scope: Scope, all: &mut Option<HashSet<String>>) {
+fn block(ex: &mut Extractor, container: Node, scope: Scope, all: &mut Option<All>) {
     for node in children(container) {
         match node.kind() {
             "decorated_definition" => {
@@ -35,6 +63,8 @@ fn block(ex: &mut Extractor, container: Node, scope: Scope, all: &mut Option<Has
             "expression_statement" => {
                 if let Some(assign) = child_of_kind(node, "assignment") {
                     assignment(ex, assign, scope, all);
+                } else if scope.parent.is_none() {
+                    extend_all(ex, node, all);
                 }
             }
             _ => {}
@@ -42,13 +72,7 @@ fn block(ex: &mut Extractor, container: Node, scope: Scope, all: &mut Option<Has
     }
 }
 
-fn definition(
-    ex: &mut Extractor,
-    node: Node,
-    outer: Node,
-    scope: Scope,
-    all: &mut Option<HashSet<String>>,
-) {
+fn definition(ex: &mut Extractor, node: Node, outer: Node, scope: Scope, all: &mut Option<All>) {
     let (Some(name), Some(body)) = (
         ex.field_text(node, "name"),
         node.child_by_field_name("body"),
@@ -75,7 +99,7 @@ fn definition(
     }
 }
 
-fn assignment(ex: &mut Extractor, node: Node, scope: Scope, all: &mut Option<HashSet<String>>) {
+fn assignment(ex: &mut Extractor, node: Node, scope: Scope, all: &mut Option<All>) {
     let Some(left) = node.child_by_field_name("left") else {
         return;
     };
@@ -85,14 +109,11 @@ fn assignment(ex: &mut Extractor, node: Node, scope: Scope, all: &mut Option<Has
     let name = ex.text(left);
     let right = node.child_by_field_name("right");
     if name == "__all__" && scope.parent.is_none() {
-        let items = right.map(children).unwrap_or_default();
-        *all = Some(
-            items
-                .into_iter()
-                .filter(|n| n.kind() == "string")
-                .map(|n| ex.text(n).trim_matches(['"', '\'']).to_string())
-                .collect(),
-        );
+        let mut listed = All::default();
+        if let Some(right) = right {
+            listed.read(ex, right);
+        }
+        *all = Some(listed);
         return;
     }
     let end = match right {
@@ -114,6 +135,25 @@ fn assignment(ex: &mut Extractor, node: Node, scope: Scope, all: &mut Option<Has
         None,
         lines(node),
     );
+}
+
+/// `__all__ += [...]`, `__all__.extend([...])`, and `__all__.append("x")`.
+fn extend_all(ex: &Extractor, statement: Node, all: &mut Option<All>) {
+    let value = if let Some(n) = child_of_kind(statement, "augmented_assignment") {
+        let ours = ex.field_text(n, "left") == Some("__all__");
+        n.child_by_field_name("right").filter(|_| ours)
+    } else if let Some(n) = child_of_kind(statement, "call") {
+        let ours = matches!(
+            ex.field_text(n, "function"),
+            Some("__all__.extend" | "__all__.append")
+        );
+        n.child_by_field_name("arguments").filter(|_| ours)
+    } else {
+        None
+    };
+    if let Some(value) = value {
+        all.get_or_insert_default().read(ex, value);
+    }
 }
 
 fn docstring(ex: &Extractor, body: Node) -> Option<String> {

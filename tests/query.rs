@@ -275,3 +275,79 @@ fn bundle_lists_dependents_on_request() {
         ]
     );
 }
+
+#[test]
+fn symbols_can_be_qualified_by_module() {
+    let repo = Repo::new(&[
+        ("src/conf.rs", "pub fn go() {}\n"),
+        ("src/other.rs", "pub fn go() {}\n"),
+    ]);
+    let data = repo.ok(&["symbol", "def", "conf::go"]);
+    assert_eq!(data["definitions"].as_array().unwrap().len(), 1);
+    assert_eq!(data["definitions"][0]["path"], "src/conf.rs");
+    repo.ok(&[
+        "symbol",
+        "slice",
+        "src/conf.rs",
+        "--symbol",
+        "crate::conf::go",
+    ]);
+    assert_eq!(repo.run(&["symbol", "def", "nope::go"]).1, 3);
+    assert_eq!(
+        repo.run(&["symbol", "slice", "src/conf.rs", "--symbol", "other::go"])
+            .1,
+        3
+    );
+}
+
+/// Overwrite everything after the header page.
+fn damage(repo: &Repo) {
+    let db = repo.path().join(".ctxctl/index.sqlite");
+    let mut bytes = std::fs::read(&db).unwrap();
+    assert!(bytes.len() > 8192, "nothing to damage");
+    bytes[4096..].fill(0xA5);
+    std::fs::write(db, bytes).unwrap();
+}
+
+#[test]
+fn partly_damaged_index_recovers() {
+    let commands: [&[&str]; 4] = [
+        &["map"],
+        &["index", "rebuild"],
+        &["symbol", "refs", "loadUser"],
+        &["bundle", "--query", "load user"],
+    ];
+    for command in commands {
+        let repo = Repo::typescript();
+        repo.ok(&["index"]);
+        damage(&repo);
+        repo.ok(command);
+        assert_eq!(repo.ok(&["index"])["files"], 5, "{command:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_index_falls_back_to_memory() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::typescript();
+    repo.ok(&["index"]);
+    let state = repo.path().join(".ctxctl");
+    let chmod = |dir: u32, file: u32| {
+        let set = |p: &std::path::Path, mode| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set(&state, 0o755);
+        for entry in std::fs::read_dir(&state).unwrap() {
+            set(&entry.unwrap().path(), file);
+        }
+        set(&state, dir);
+    };
+    chmod(0o555, 0o444);
+    let fresh = repo.run(&["map"]);
+    repo.write("src/new.ts", "export function added() {}\n");
+    let stale = repo.run(&["symbol", "def", "added"]);
+    chmod(0o755, 0o644); // so the temporary directory can be removed
+    assert_eq!(fresh.1, 0, "{}", fresh.0);
+    assert_eq!(stale.1, 0, "{}", stale.0);
+}
