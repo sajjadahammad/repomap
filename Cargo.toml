@@ -1,0 +1,42 @@
+[package]
+name = "ctxctl"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "Fast, token-budgeted codebase context CLI for coding agents"
+
+[lib]
+name = "ctxctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ctxctl"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+ignore = "0.4"
+rayon = "1.12"
+regex = "1"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+thiserror = "2"
+toml = "1"
+tree-sitter = "0.27"
+tree-sitter-go = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,104 @@
+# ctxctl
+
+Fast, token-budgeted codebase context for coding agents. A single Rust binary
+that answers "what is in this repo?", "where is this symbol?", and "did my patch
+compile?" with compact JSON instead of `grep`/`cat` loops.
+
+Languages: TypeScript, TSX, JavaScript, Rust, Python, Go.
+
+## Install
+
+```sh
+cargo install --path .
+```
+
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `ctxctl map [--max-tokens N] [--lang ts,rs] [--depth N]` | Public signatures, most important files first |
+| `ctxctl symbol def <name>` | Path, line range, signature, docs |
+| `ctxctl symbol refs <name>` | Usages with their enclosing function; no comments or strings |
+| `ctxctl symbol slice <file> --symbol <name> [--context-lines N]` | Source of one symbol |
+| `ctxctl bundle --entry <file> --query "<task>" [--max-tokens N] [--hops N] [--include-dependents]` | Full primary files plus skeletons of their imports, and optionally of the files that import them |
+| `ctxctl index [status\|rebuild]` | Update, inspect, or rebuild the index |
+| `ctxctl verify --patch <file\|-> --cmd "<check>" [--rollback-on-fail]` | Apply a diff atomically, run a check, return only errors |
+| `ctxctl mcp [--read-only]` | Serve all of the above as MCP tools |
+
+Global flags: `--root <path>` (default `.`) and `--max-file-bytes <n>` (default 1 MiB).
+See [docs/integration.md](docs/integration.md) for Claude Code and TypeScript setup.
+
+## Output contract
+
+stdout carries one JSON object, stderr carries logs:
+
+```json
+{ "ok": true, "data": {}, "meta": { "duration_ms": 18, "est_tokens": 1420 } }
+{ "ok": false, "error": { "code": "not_found", "message": "..." }, "meta": { "duration_ms": 3 } }
+```
+
+`meta.truncated` (`{ count, items }`) lists what a limit left out. `outline`
+strings hold one `<line> <signature>` per row, indented by nesting.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | Runtime error |
+| 2 | Invalid arguments, or a path outside the workspace or blocked |
+| 3 | Symbol or file not found |
+| 4 | Patch did not apply, or checks failed |
+
+## Architecture
+
+```text
+src/
+├── main.rs, lib.rs     entry point and module map
+├── cli.rs              clap definitions and dispatch
+├── mcp/                JSON-RPC server and tool schemas
+├── commands/           one module per subcommand, shared by cli and mcp
+├── index/              SQLite + FTS5: schema, incremental sync, queries
+├── graph/              import resolution, PageRank, git recency
+├── lang/               tree-sitter extraction, one module per language
+├── verify/             diff parser, atomic apply, runner, error parsers
+├── workspace/          root sandbox, file walker, secret rules
+├── error.rs            errors and exit codes
+├── output.rs           JSON envelope
+└── tokens.rs           token estimate and budget
+tests/                  end-to-end tests against the real binary
+```
+
+Every query first syncs `.ctxctl/index.sqlite`: files whose size or mtime moved
+are re-hashed, and only those with new content are re-parsed. The directory
+ignores itself in git and is safe to delete.
+
+## Behaviour worth knowing
+
+- **Token counts are estimates** from a fast heuristic, not a real tokenizer.
+  `--max-tokens` is a hard ceiling on that estimate of `data` plus `truncated`.
+- **`symbol refs` matches by name.** There is no type inference, so `a.load()`
+  and `b.load()` are both references to `load`.
+- **Import resolution is lexical.** It covers relative paths, `tsconfig` `paths`
+  and `baseUrl` (not `extends`), npm workspaces, Cargo crates and modules, Python
+  packages, and Go modules.
+- **`pub(crate)` counts as public**, since the reader is working in the repo.
+- **`verify --cmd` runs a shell command with your privileges.** The sandbox
+  covers patch targets, not the command. `mcp --read-only` removes the tool.
+- **Each root has its own index.** `--root src` creates `src/.ctxctl/`; a note on
+  stderr says so when a parent directory is already indexed.
+- **A patch stays applied when checks fail** unless `--rollback-on-fail` is set.
+  Rollback restores patched files only, not side effects of the command.
+- **Secret files are skipped by name** (`.env*`, `*.pem`, `*.key`, ...). Secrets
+  hard-coded in source files are not detected.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets
+```
+
+CI runs both on Linux and macOS, plus `cargo fmt --check` and a build on the
+minimum supported Rust version.
+
+After changing the schema or symbol extraction, bump `VERSION` in
+`src/index/schema.rs` so existing indexes are rebuilt.
