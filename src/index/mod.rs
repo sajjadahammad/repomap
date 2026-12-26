@@ -6,7 +6,7 @@ mod sync;
 pub mod text;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 
@@ -123,11 +123,21 @@ fn prepare_state_dir(root: &Path) -> Option<PathBuf> {
     (!db.is_symlink()).then_some(db)
 }
 
+const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn configure(conn: Connection) -> rusqlite::Result<Connection> {
-    conn.busy_timeout(Duration::from_secs(10))?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
-    )?;
+    conn.busy_timeout(LOCK_TIMEOUT)?;
+    // SQLite ignores the busy timeout while switching to WAL, so processes
+    // racing to create the index have to wait for each other here.
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    while let Err(e) = conn.execute_batch("PRAGMA journal_mode = WAL") {
+        let busy = e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy);
+        if !busy || Instant::now() >= deadline {
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")?;
     if user_version(&conn)? != schema::VERSION {
         recreate(&conn, false)?;
     }

@@ -193,12 +193,15 @@ fn corrupt_index_is_rebuilt() {
 
 #[test]
 fn concurrent_first_runs_agree() {
-    let repo = Repo::typescript();
-    std::thread::scope(|s| {
-        for _ in 0..8 {
-            s.spawn(|| assert_eq!(repo.ok(&["map"])["total_files"], 5));
-        }
-    });
+    // Several rounds, because the race to create the index is narrow.
+    for _ in 0..10 {
+        let repo = Repo::typescript();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| assert_eq!(repo.ok(&["map"])["total_files"], 5));
+            }
+        });
+    }
 }
 
 #[test]
