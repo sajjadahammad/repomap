@@ -17,6 +17,8 @@ pub struct Line {
     pub tag: Tag,
     /// Without its line terminator.
     pub text: String,
+    /// The patch spells this line with a CRLF ending.
+    pub crlf: bool,
     /// Followed by `\ No newline at end of file`.
     pub no_newline: bool,
 }
@@ -43,8 +45,10 @@ fn bad(msg: impl std::fmt::Display) -> CtxError {
 }
 
 pub fn parse(input: &str) -> Result<Vec<FilePatch>> {
-    let lines: Vec<&str> = input
-        .split('\n')
+    let raw: Vec<&str> = input.split('\n').collect();
+    let crlf: Vec<bool> = raw.iter().map(|l| l.ends_with('\r')).collect();
+    let lines: Vec<&str> = raw
+        .iter()
         .map(|l| l.strip_suffix('\r').unwrap_or(l))
         .collect();
     let mut patches = Vec::new();
@@ -52,11 +56,11 @@ pub fn parse(input: &str) -> Result<Vec<FilePatch>> {
     while i < lines.len() {
         if let Some(header) = lines[i].strip_prefix("diff --git ") {
             i += 1;
-            patches.push(git_section(&lines, &mut i, header)?);
+            patches.push(git_section(&lines, &crlf, &mut i, header)?);
         } else if is_file_header(&lines, i) {
             let mut patch = FilePatch::default();
             file_header(&lines, &mut i, &mut patch)?;
-            hunks(&lines, &mut i, &mut patch)?;
+            hunks(&lines, &crlf, &mut i, &mut patch)?;
             patches.push(patch);
         } else if lines[i].starts_with("@@ ") {
             return Err(bad(format!("line {}: hunk without a file header", i + 1)));
@@ -74,7 +78,7 @@ fn is_file_header(lines: &[&str], i: usize) -> bool {
     lines[i].starts_with("--- ") && lines.get(i + 1).is_some_and(|l| l.starts_with("+++ "))
 }
 
-fn git_section(lines: &[&str], i: &mut usize, header: &str) -> Result<FilePatch> {
+fn git_section(lines: &[&str], crlf: &[bool], i: &mut usize, header: &str) -> Result<FilePatch> {
     // Without ---/+++ lines the header is the only source of the path; it is
     // unambiguous because both halves are then the same.
     let half = header.len() / 2;
@@ -109,7 +113,7 @@ fn git_section(lines: &[&str], i: &mut usize, header: &str) -> Result<FilePatch>
             return Err(bad("binary patches are not supported"));
         } else if is_file_header(lines, *i) {
             file_header(lines, i, &mut patch)?;
-            hunks(lines, i, &mut patch)?;
+            hunks(lines, crlf, i, &mut patch)?;
             break;
         } else if line.starts_with("diff --git ") {
             break;
@@ -166,7 +170,7 @@ fn file_header(lines: &[&str], i: &mut usize, patch: &mut FilePatch) -> Result<(
     Ok(())
 }
 
-fn hunks(lines: &[&str], i: &mut usize, patch: &mut FilePatch) -> Result<()> {
+fn hunks(lines: &[&str], crlf: &[bool], i: &mut usize, patch: &mut FilePatch) -> Result<()> {
     while *i < lines.len() && lines[*i].starts_with("@@") {
         let at = *i + 1;
         let (old_start, mut old_left, mut new_left) =
@@ -201,6 +205,7 @@ fn hunks(lines: &[&str], i: &mut usize, patch: &mut FilePatch) -> Result<()> {
             hunk.lines.push(Line {
                 tag,
                 text: text.to_string(),
+                crlf: crlf[*i],
                 no_newline: false,
             });
             *i += 1;

@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::error::{CtxError, Result};
 use crate::output::{envelope, print_line};
+use crate::verify::signals;
 use crate::workspace::Workspace;
 
 /// Newest first; the first is offered when the client asks for an unknown one.
@@ -42,6 +43,10 @@ pub fn serve(ws: &Workspace, args: &McpArgs) -> Result<()> {
         };
         if let Some(response) = response {
             print_line(&response);
+        }
+        // `verify` held a signal back to clean up; honour it now.
+        if signals::received() {
+            break;
         }
     }
     Ok(())

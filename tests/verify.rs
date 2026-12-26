@@ -103,3 +103,103 @@ fn empty_command_is_rejected_before_patching() {
         "provide a patch, a command, or both"
     );
 }
+
+#[test]
+fn case_only_rename_works_and_rolls_back() {
+    let repo = Repo::new(&[("src/user.ts", "one\n")]);
+    let diff = "diff --git a/src/user.ts b/src/User.ts\nsimilarity index 50%\nrename from src/user.ts\nrename to src/User.ts\n--- a/src/user.ts\n+++ b/src/User.ts\n@@ -1 +1 @@\n-one\n+two\n";
+    let names = || -> Vec<String> {
+        let dir = std::fs::read_dir(repo.path().join("src")).unwrap();
+        dir.map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    };
+    let args = [
+        "verify",
+        "--patch",
+        "-",
+        "--rollback-on-fail",
+        "--cmd",
+        "false",
+    ];
+    let (value, code) = repo.run_with(&args, diff);
+    assert_eq!(
+        (code, &value["data"]["rolled_back"]),
+        (4, &true.into()),
+        "{value}"
+    );
+    assert_eq!(
+        (names(), repo.read("src/user.ts")),
+        (vec!["user.ts".into()], "one\n".into())
+    );
+
+    let (value, code) = repo.run_with(&["verify", "--patch", "-"], diff);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(
+        (names(), repo.read("src/User.ts")),
+        (vec!["User.ts".into()], "two\n".into())
+    );
+}
+
+#[test]
+fn unlocated_errors_come_with_the_log_tail() {
+    let cmd = "echo 'real cause: missing DB_URL'; echo 'error: it broke'; exit 1";
+    let (value, _) = repo().run(&["verify", "--cmd", cmd]);
+    let checks = &value["data"]["checks"];
+    assert_eq!(checks["errors"][0]["message"], "it broke");
+    assert!(
+        checks["output_tail"]
+            .as_str()
+            .unwrap()
+            .contains("missing DB_URL")
+    );
+}
+
+#[test]
+fn termination_stops_the_check_and_rolls_back() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let repo = repo();
+    let cmd = "echo $$ > pid; touch started; sleep 60; touch finished";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ctxctl"))
+        .args(["verify", "--patch", "-", "--rollback-on-fail", "--cmd", cmd])
+        .current_dir(repo.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(EDIT.as_bytes())
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !repo.exists("started") {
+        assert!(std::time::Instant::now() < deadline, "check never started");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(repo.read("a.txt"), "one\nTWO\n");
+    let signal = |sig: &str, pid: &str| {
+        let status = Command::new("kill")
+            .args([sig, pid])
+            .stderr(Stdio::null())
+            .status();
+        status.unwrap().success()
+    };
+    assert!(signal("-TERM", &child.id().to_string()));
+    let out = child.wait_with_output().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(4), "{value}");
+    assert_eq!(value["data"]["rolled_back"], true);
+    assert!(
+        value["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted")
+    );
+    assert_eq!(repo.read("a.txt"), "one\ntwo\n");
+    assert!(
+        !signal("-0", repo.read("pid").trim()),
+        "check still running"
+    );
+}

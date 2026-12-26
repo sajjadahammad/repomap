@@ -10,7 +10,7 @@ use crate::error::{CtxError, Result};
 use crate::output::Output;
 use crate::tokens::Budget;
 use crate::verify::diagnostics::{self, Diagnostic};
-use crate::verify::{apply, patch, runner};
+use crate::verify::{apply, patch, runner, signals};
 use crate::workspace::Workspace;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
@@ -74,7 +74,7 @@ struct Checks {
     timed_out: bool,
     errors: Vec<Diagnostic>,
     warnings: usize,
-    /// Raw tail, only when a failure produced nothing parseable.
+    /// Raw tail, only when no parsed error points at a file.
     #[serde(skip_serializing_if = "Option::is_none")]
     output_tail: Option<String>,
 }
@@ -109,6 +109,8 @@ pub fn run(ws: &Workspace, diff: Option<&str>, options: &VerifyOptions) -> Resul
     if options.cmd.as_ref().is_some_and(|c| c.trim().is_empty()) {
         return Err(CtxError::InvalidArgs("the check command is empty".into()));
     }
+    // From here until the report is ready, signals wait for the cleanup.
+    let _guard = signals::Guard::install();
     let applied = match diff {
         Some(diff) => Some(apply::apply(ws, &patch::parse(diff)?)?),
         None => None,
@@ -158,11 +160,14 @@ pub fn run(ws: &Workspace, diff: Option<&str>, options: &VerifyOptions) -> Resul
             }
         }
     }
-    let output_tail = (!result.success && errors.is_empty())
+    // An error without a location is often just a runner saying that something
+    // failed, so the log itself has to explain why.
+    let output_tail = (!result.success && errors.iter().all(|e| e.file.is_none()))
         .then(|| tail(&result.output, &mut budget))
         .filter(|t| !t.is_empty());
     let failure = (!result.success).then(|| {
         CtxError::ChecksFailed(match (result.timed_out, result.exit_code) {
+            _ if result.interrupted => "interrupted before the command finished".into(),
             (true, _) => format!("command timed out after {}s", options.timeout_secs),
             (_, Some(code)) => format!("command exited with code {code}"),
             _ => "command was killed by a signal".into(),

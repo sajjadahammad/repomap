@@ -38,7 +38,7 @@ macro_rules! pattern {
 // src/a.ts(3,5): error TS2322: message
 pattern!(
     TSC,
-    r"^(?P<file>[^\s(][^(]*)\((?P<line>\d+),(?P<col>\d+)\): (?P<sev>error|warning) (?P<code>TS\d+): (?P<msg>.+)$"
+    r"^(?P<file>\S.*?)\((?P<line>\d+),(?P<col>\d+)\): (?P<sev>error|warning) (?P<code>TS\d+): (?P<msg>.+)$"
 );
 // src/a.ts:3:5 - error TS2322: message
 pattern!(
@@ -75,6 +75,23 @@ pattern!(
     VITEST_AT,
     r"^\s*❯ (?:.+ )?\(?(?P<file>[^\s()]+?):(?P<line>\d+):(?P<col>\d+)\)?$"
 );
+// FAIL src/a.test.ts (5.1 s), then one `  ● suite › case` block per failure
+pattern!(
+    JEST_FILE,
+    r"^\s*FAIL\s+(?:\S+ )?(?P<file>\S+\.[cm]?[jt]sx?)(?: \([\d.]+ m?s\))?$"
+);
+pattern!(JEST_CASE, r"^\s+● (?P<code>.+)$");
+pattern!(JEST_END, r"^\s*(?:FAIL|PASS|Test Suites:)\s");
+//   at Object.<anonymous> (src/a.test.ts:4:13)
+pattern!(
+    JEST_AT,
+    r"^\s+at (?:.+ \()?(?P<file>[^\s()][^()]*?):(?P<line>\d+):(?P<col>\d+)\)?$"
+);
+// Task runners reporting that a command failed, which says nothing new.
+pattern!(
+    RUNNER_SUMMARY,
+    r#"(?i)^(?:script ".*" (?:exited|was terminated)|(?:command|recipe|process|task)\b.*\b(?:failed|exited|completed)\b.*\b(?:code|status)\b)"#
+);
 // file:3:5: message / file:3: error: message [code] (go, mypy, ruff, gcc, pytest)
 pattern!(
     GENERIC,
@@ -89,6 +106,7 @@ pub fn parse(log: &str, root: &Path) -> Report {
         report: Report::default(),
     };
     let mut eslint_file: Option<&str> = None;
+    let mut jest_file: Option<String> = None;
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
@@ -106,7 +124,7 @@ pub fn parse(log: &str, root: &Path) -> Report {
                 .take_while(|l| !l.trim().is_empty())
                 .find_map(|l| RUSTC_AT.captures(l));
             let message = text(&c, "msg").unwrap_or_default();
-            if at.is_some() || !is_cargo_summary(&message) {
+            if at.is_some() || !is_summary(&message) {
                 sink.add(&c, at.as_ref(), message);
             }
         } else if let Some(c) = PANIC.captures(line) {
@@ -120,7 +138,25 @@ pub fn parse(log: &str, root: &Path) -> Report {
                 i += 1;
             }
             sink.add(&c, None, message.join("\n"));
+        } else if let Some(c) = JEST_FILE.captures(line).filter(|_| {
+            let next = lines[i..].iter().find(|l| !l.trim().is_empty());
+            next.is_some_and(|l| JEST_CASE.is_match(l))
+        }) {
+            jest_file = text(&c, "file").map(|f| sink.relative(&f));
+        } else if let (Some(file), Some(c)) = (&jest_file, JEST_CASE.captures(line)) {
+            let len = lines[i..]
+                .iter()
+                .position(|l| JEST_CASE.is_match(l) || JEST_END.is_match(l))
+                .unwrap_or(lines.len() - i);
+            let block = &lines[i..i + len];
+            i += len;
+            // `● Console` holds captured logs, not a failure.
+            if text(&c, "code").as_deref() != Some("Console") {
+                let d = jest_failure(&sink, file, &c, block);
+                sink.push(&c, d);
+            }
         } else if let Some(c) = VITEST.captures(line) {
+            jest_file = None;
             let block = &lines[i..(i + 60).min(lines.len())];
             let end = block
                 .iter()
@@ -149,8 +185,35 @@ pub fn parse(log: &str, root: &Path) -> Report {
     sink.report
 }
 
-fn is_cargo_summary(message: &str) -> bool {
-    message.starts_with("could not compile")
+/// Message, expectation, and the stack frame nearest to the test.
+fn jest_failure(sink: &Sink, file: &str, case: &Captures, block: &[&str]) -> Diagnostic {
+    let trimmed = || block.iter().map(|l| l.trim()).filter(|l| !l.is_empty());
+    let mut message: Vec<&str> = trimmed().take(1).collect();
+    let details = trimmed().skip(1);
+    message.extend(details.filter(|l| l.starts_with("Expected") || l.starts_with("Received")));
+    let frames: Vec<Diagnostic> = block
+        .iter()
+        .filter_map(|l| JEST_AT.captures(l))
+        .map(|at| sink.build(case, Some(&at), String::new()))
+        .collect();
+    let ours = |d: &&Diagnostic| d.file.as_deref() == Some(file);
+    let local = |d: &&Diagnostic| !d.file.as_ref().is_some_and(|f| f.contains("node_modules"));
+    let at = frames
+        .iter()
+        .find(ours)
+        .or_else(|| frames.iter().find(local));
+    Diagnostic {
+        file: at.map_or_else(|| Some(file.to_string()), |d| d.file.clone()),
+        line: at.and_then(|d| d.line),
+        col: at.and_then(|d| d.col),
+        code: text(case, "code"),
+        message: message.join("\n"),
+    }
+}
+
+fn is_summary(message: &str) -> bool {
+    RUNNER_SUMMARY.is_match(message)
+        || message.starts_with("could not compile")
         || message.starts_with("aborting due to")
         || message.starts_with("test failed")
         || message.contains("generated ") && message.contains(" warning")
@@ -239,6 +302,30 @@ mod tests {
                 "-:0:0 TS5083 Cannot read file.",
             ]
         );
+    }
+
+    #[test]
+    fn tsc_paths_with_parentheses() {
+        let log = "src/(app)/page.tsx(3,5): error TS2322: bad (1,2): x\n";
+        assert_eq!(errors(log), ["src/(app)/page.tsx:3:5 TS2322 bad (1,2): x"]);
+    }
+
+    #[test]
+    fn jest() {
+        let log = "PASS src/ok.test.ts\nFAIL src/a.test.ts (5.1 s)\n  ● Console\n\n    console.log\n      src/x.ts:1:1: hi\n\n  ● math › adds\n\n    expect(received).toBe(expected) // Object.is equality\n\n    Expected: 3\n    Received: 2\n\n      3 | x\n\n      at fail (node_modules/expect/index.js:1:1)\n      at Object.<anonymous> (src/a.test.ts:4:13)\n\n  ● math › subs\n\n    boom\n\n      at helper (src/h.ts:2:3)\n      at Object.toBe (/repo/src/a.test.ts:9:13)\n\nTest Suites: 1 failed\n";
+        assert_eq!(
+            errors(log),
+            [
+                "src/a.test.ts:4:13 math › adds expect(received).toBe(expected) // Object.is equality\nExpected: 3\nReceived: 2",
+                "src/a.test.ts:9:13 math › subs boom",
+            ]
+        );
+    }
+
+    #[test]
+    fn runner_summaries_are_not_errors() {
+        let log = "error: script \"test\" exited with code 1\nerror: Recipe `t` failed on line 2 with exit code 1\nerror: command not allowed\n";
+        assert_eq!(errors(log), ["-:0:0 - command not allowed"]);
     }
 
     #[test]

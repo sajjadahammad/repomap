@@ -52,6 +52,17 @@ pub fn apply(ws: &Workspace, patches: &[FilePatch]) -> Result<Applied> {
         };
         let label = patch.new.as_ref().or(patch.old.as_ref());
         let label = label.map_or("", String::as_str);
+        // On a case-insensitive disk `user.ts` and `User.ts` are one file. Under
+        // its new name it does not exist yet, whatever the disk says.
+        if let (Some(old), Some(new)) = (&patch.old, &patch.new)
+            && old != new
+            && same_file(&originals[old].0, &originals[new].0)
+        {
+            state.insert(new.clone(), None);
+            if let Some(original) = originals.get_mut(new) {
+                original.1 = None;
+            }
+        }
         if patch.new.is_some() && patch.new != patch.old && state[label].is_some() {
             return Err(CtxError::PatchFailed(format!(
                 "{label}: file already exists"
@@ -86,7 +97,9 @@ pub fn apply(ws: &Workspace, patches: &[FilePatch]) -> Result<Applied> {
         originals: originals.into_values().collect(),
         created_dirs: Vec::new(),
     };
-    for (rel, contents) in &state {
+    // Deletions first: a case-only rename deletes and creates the same path.
+    let (writes, deletions): (Vec<_>, Vec<_>) = state.iter().partition(|(_, c)| c.is_some());
+    for (rel, contents) in deletions.into_iter().chain(writes) {
         let target = ws.root().join(rel);
         if let Err(e) = write(&target, contents.as_ref(), &mut applied.created_dirs) {
             let undo = applied.rollback();
@@ -105,7 +118,9 @@ impl Applied {
     /// Restore every touched file to its state before the patch.
     pub fn rollback(&self) -> Result<()> {
         let mut first_error = None;
-        for (target, original) in &self.originals {
+        let (writes, deletions): (Vec<_>, Vec<_>) =
+            self.originals.iter().partition(|(_, o)| o.is_some());
+        for (target, original) in deletions.into_iter().chain(writes) {
             if let Err(e) = write(target, original.as_ref(), &mut Vec::new()) {
                 first_error.get_or_insert(CtxError::io(
                     format!("cannot restore {}", target.display()),
@@ -118,6 +133,11 @@ impl Applied {
         }
         first_error.map_or(Ok(()), Err)
     }
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    // Canonical paths carry the spelling on disk, so aliases compare equal.
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn read(target: &Path, rel: &str) -> Result<Option<Contents>> {
@@ -215,6 +235,14 @@ fn patch_text(text: &str, hunks: &[Hunk], label: &str) -> Result<String> {
         })?;
         drift = at as isize - stated as isize;
         out.extend(lines[consumed..at].iter().map(|l| l.to_string()));
+        // If the hunk spells the old lines exactly as the file does, its line
+        // endings are deliberate. Otherwise it was written without regard to
+        // them, as hand-made diffs are, and added lines follow the file.
+        let old_lines = hunk.lines.iter().filter(|l| l.tag != Tag::Add);
+        let exact = old_lines
+            .zip(&lines[at..])
+            .all(|(l, have)| !have.ends_with('\n') || l.crlf == have.ends_with("\r\n"))
+            && (!old.is_empty() || lines.is_empty());
         let mut cursor = at;
         for line in &hunk.lines {
             match line.tag {
@@ -224,7 +252,14 @@ fn patch_text(text: &str, hunks: &[Hunk], label: &str) -> Result<String> {
                 }
                 Tag::Remove => cursor += 1,
                 Tag::Add if line.no_newline => out.push(line.text.clone()),
-                Tag::Add => out.push(format!("{}{eol}", line.text)),
+                Tag::Add => {
+                    let eol = match (exact, line.crlf) {
+                        (false, _) => eol,
+                        (true, true) => "\r\n",
+                        (true, false) => "\n",
+                    };
+                    out.push(format!("{}{eol}", line.text));
+                }
             }
         }
         consumed = cursor;
@@ -280,6 +315,20 @@ mod tests {
         assert_eq!(patched("a\r\nb", diff).unwrap(), "A\r\nb");
         let diff = "--- f\n+++ f\n@@ -1 +1,2 @@\n a\n+b\n\\ No newline at end of file\n";
         assert_eq!(patched("a\n", diff).unwrap(), "a\nb");
+    }
+
+    #[test]
+    fn honours_deliberate_line_endings() {
+        let head = "--- a/f\n+++ b/f\n";
+        let to_lf = format!("{head}@@ -1,2 +1,2 @@\n-a\r\n-b\r\n+a\n+b\n");
+        assert_eq!(patched("a\r\nb\r\n", &to_lf).unwrap(), "a\nb\n");
+        let to_crlf = format!("{head}@@ -1 +1 @@\n-a\n+a\r\n");
+        assert_eq!(patched("a\n", &to_crlf).unwrap(), "a\r\n");
+        let new = "--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+a\r\n";
+        assert_eq!(patched("", new).unwrap(), "a\r\n");
+        // A diff mangled to CRLF as a whole must not convert an LF file.
+        let mangled = format!("{head}@@ -1 +1 @@\n-a\n+b\n").replace('\n', "\r\n");
+        assert_eq!(patched("a\n", &mangled).unwrap(), "b\n");
     }
 
     #[test]
