@@ -13,6 +13,7 @@ use crate::lang::{Lang, Symbol, refs};
 use crate::output::Output;
 use crate::tokens::{self, Budget};
 use crate::workspace::Workspace;
+use crate::workspace::walker::is_test_path;
 
 #[derive(Debug, Subcommand)]
 pub enum SymbolCommand {
@@ -179,7 +180,7 @@ pub fn refs(ws: &Workspace, args: &NameArgs) -> Result<Output> {
     }
     let index = Index::synced(ws)?;
     let files = index.files_mentioning(name)?;
-    let found: Vec<FileHits> = files
+    let mut found: Vec<FileHits> = files
         .into_par_iter()
         .filter_map(|f| {
             let text = ws.read_text(&f.path).ok()?;
@@ -200,6 +201,8 @@ pub fn refs(ws: &Workspace, args: &NameArgs) -> Result<Output> {
     }
 
     let total: usize = found.iter().map(|(_, _, hits)| hits.len()).sum();
+    // Tests last, so they are what a tight budget drops first.
+    found.sort_by_key(|(path, ..)| is_test_path(path));
     let mut files: BTreeMap<String, Vec<Reference>> = BTreeMap::new();
     let mut omitted = Vec::new();
     for (path, id, hits) in found {
@@ -209,7 +212,7 @@ pub fn refs(ws: &Workspace, args: &NameArgs) -> Result<Output> {
                 line: o.line,
                 col: o.col,
                 kind: o.kind,
-                within: enclosing(&symbols, o.line, name),
+                within: caller(enclosing(&symbols, o.line, name), o.function),
                 text,
             };
             let fits = if files.contains_key(&path) {
@@ -228,13 +231,23 @@ pub fn refs(ws: &Workspace, args: &NameArgs) -> Result<Output> {
     Ok(Output::new(data)?.with_truncated(omitted, args.max_tokens))
 }
 
+/// Indexed symbols give a qualified name but stop at top-level declarations
+/// and members; the AST knows about functions nested inside them.
+fn caller(outer: Option<String>, inner: Option<String>) -> Option<String> {
+    match (outer, inner) {
+        (Some(o), Some(i)) if o.rsplit('.').next() != Some(&i) => Some(format!("{o} > {i}")),
+        (None, inner) => inner,
+        (outer, _) => outer,
+    }
+}
+
 fn enclosing(symbols: &[Symbol], line: u32, name: &str) -> Option<String> {
     symbols
         .iter()
         .filter(|s| (s.start_line..=s.end_line).contains(&line))
         // A declaration does not contain itself.
         .filter(|s| !(s.name == name && s.start_line == line))
-        .min_by_key(|s| s.end_line - s.start_line)
+        .min_by_key(|s| (s.end_line - s.start_line, std::cmp::Reverse(s.depth)))
         .map(Symbol::qualified)
 }
 

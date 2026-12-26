@@ -9,6 +9,8 @@ pub struct Occurrence {
     pub line: u32,
     pub col: u32,
     pub kind: &'static str,
+    /// Innermost named function around it, however deeply nested.
+    pub function: Option<String>,
 }
 
 pub fn find(lang: Lang, src: &str, name: &str) -> Vec<Occurrence> {
@@ -23,11 +25,46 @@ pub fn find(lang: Lang, src: &str, name: &str) -> Vec<Occurrence> {
                 line: node.start_position().row as u32 + 1,
                 col: node.start_position().column as u32 + 1,
                 kind: classify(node, src),
+                function: enclosing_function(node, src),
             });
         }
         true
     });
     out
+}
+
+/// Named after its declaration, or after the variable, field, or property an
+/// anonymous function is assigned to.
+fn enclosing_function(node: Node, src: &str) -> Option<String> {
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        let holder = match parent.kind() {
+            "arrow_function" | "function_expression" | "generator_function"
+                if parent.child_by_field_name("name").is_none() =>
+            {
+                parent.parent().filter(|h| is_field(*h, "value", parent))
+            }
+            "function_expression"
+            | "generator_function"
+            | "function_declaration"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "method_declaration"
+            | "function_definition"
+            | "function_item" => Some(parent),
+            _ => None,
+        };
+        let name = holder.and_then(|h| {
+            h.child_by_field_name("name")
+                .or_else(|| h.child_by_field_name("key"))
+        });
+        // A function's own name is not inside the function.
+        if let Some(name) = name.filter(|n| n.id() != node.id()) {
+            return Some(src[name.byte_range()].to_string());
+        }
+        current = parent;
+    }
+    None
 }
 
 fn is_identifier_kind(kind: &str) -> bool {

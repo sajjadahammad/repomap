@@ -9,9 +9,8 @@ use crate::index::Index;
 use crate::output::Output;
 use crate::workspace::Workspace;
 
-pub const INSTRUCTIONS: &str = "Token-budgeted code context. Start with `map` for an overview or \
-`bundle` for a task, then `symbol_def`, `symbol_refs`, and `symbol_slice` for details instead of \
-reading whole files. Outline rows read `<line> <signature>`.";
+pub const INSTRUCTIONS: &str = "Code index. One `symbol_refs` call answers \"who calls X\". \
+Outline rows read `<line> <signature>`.";
 
 const WRITE_TOOL: &str = "verify";
 
@@ -50,79 +49,47 @@ fn parse<T: DeserializeOwned>(args: Value) -> Result<T> {
     serde_json::from_value(args).map_err(|e| CtxError::InvalidArgs(e.to_string()))
 }
 
+/// Schemas are resent to the model on every turn, so they stay terse. Rarely
+/// needed options (`max_tokens`, `hops`, ...) are accepted but not advertised.
 pub fn list(read_only: bool) -> Vec<Value> {
-    let string = |d: &str| json!({ "type": "string", "description": d });
-    let integer =
-        |d: &str, min: u64| json!({ "type": "integer", "minimum": min, "description": d });
-    let strings =
-        |d: &str| json!({ "type": "array", "items": { "type": "string" }, "description": d });
-    let max_tokens = |default: usize| {
-        integer(
-            &format!("Hard ceiling on the result size (default {default})"),
-            100,
-        )
-    };
-    let name = string("Symbol name, e.g. `loadUser`");
-
+    let string = json!({ "type": "string" });
+    let strings = json!({ "type": "array", "items": { "type": "string" } });
+    let boolean = json!({ "type": "boolean" });
     let mut tools = vec![
         tool(
             "map",
-            "Overview of the repository: public signatures per file, most important files first.",
-            json!({
-                "max_tokens": max_tokens(8000),
-                "lang": strings("Only these languages: ts, js, rs, py, go"),
-                "depth": integer("Only files at most this many path components deep", 1),
-            }),
+            "Outline of the repo's public signatures, key files first.",
+            json!({ "lang": strings, "max_tokens": { "type": "integer" } }),
             &[],
         ),
         tool(
             "symbol_def",
-            "Find where a symbol is declared: path, line range, signature, and docs.",
-            json!({
-                "name": string("Symbol name, optionally qualified, e.g. `User.load`"),
-                "max_tokens": max_tokens(8000),
-            }),
+            "Where a symbol is declared.",
+            json!({ "name": string }),
             &["name"],
         ),
         tool(
             "symbol_refs",
-            "Find usages of a name with the enclosing function (callers). Ignores comments and strings. Matches by name, not by type.",
-            json!({ "name": name, "max_tokens": max_tokens(8000) }),
+            "All usages of a name, each with its enclosing function (callers). Skips comments and strings.",
+            json!({ "name": string }),
             &["name"],
         ),
         tool(
             "symbol_slice",
-            "Read the source of one symbol instead of the whole file.",
-            json!({
-                "file": string("Path relative to the workspace root"),
-                "symbol": string("Symbol name, optionally qualified, e.g. `User.load`"),
-                "context_lines": integer("Extra lines above and below", 0),
-                "max_tokens": max_tokens(8000),
-            }),
+            "Source of one symbol. `Class.method` works.",
+            json!({ "file": string, "symbol": string }),
             &["file", "symbol"],
         ),
         tool(
             "bundle",
-            "Context pack for a task: full source of the entry files and best query matches, plus signature skeletons of what they import. Provide `entry`, `query`, or both.",
-            json!({
-                "entry": strings("Files to start from"),
-                "query": string("Task description or keywords"),
-                "max_tokens": max_tokens(8000),
-                "hops": integer("Import hops to follow (default 2)", 0),
-                "include_dependents": { "type": "boolean", "description": "Also list files that import the primary files. Use before editing to see what could break" },
-            }),
+            "Source of `entry` files, or of the best matches for `query`, plus outlines of their imports. `include_dependents` adds the files importing them.",
+            json!({ "entry": strings, "query": string, "include_dependents": boolean, "max_tokens": { "type": "integer" } }),
             &[],
         ),
         tool(
             WRITE_TOOL,
-            "Apply a unified diff atomically, then run a check command and return only structured errors. The patch stays applied when checks fail unless rollback_on_fail is set.",
-            json!({
-                "patch": string("Unified diff text"),
-                "cmd": string("Shell command, e.g. `tsc --noEmit`"),
-                "rollback_on_fail": { "type": "boolean", "description": "Undo the patch if the command fails" },
-                "timeout_secs": integer("Kill the command after this long (default 300)", 1),
-                "max_tokens": max_tokens(4000),
-            }),
+            "Apply a unified diff, run a check command, return only its errors. A failing patch stays applied unless `rollback_on_fail`.",
+            json!({ "patch": string, "cmd": string, "rollback_on_fail": boolean, "timeout_secs": { "type": "integer" } }),
             &[],
         ),
     ];

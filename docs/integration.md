@@ -17,7 +17,8 @@ Or in a project's `.mcp.json`:
 ```
 
 Tools: `map`, `symbol_def`, `symbol_refs`, `symbol_slice`, `bundle`, `verify`.
-Add `--read-only` to leave out `verify`, which edits files and runs commands.
+Queries answer in compact plain text rather than the CLI's JSON; errors and
+`verify` reports stay JSON. Add `--read-only` to leave out `verify`, which edits files and runs commands.
 
 Any other MCP client works the same way: start `ctxctl mcp` and speak
 newline-delimited JSON-RPC over stdio.

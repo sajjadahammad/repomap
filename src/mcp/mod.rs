@@ -1,5 +1,6 @@
 //! Model Context Protocol server: newline-delimited JSON-RPC 2.0 over stdio.
 
+mod render;
 mod tools;
 
 use std::io::BufRead;
@@ -102,6 +103,12 @@ fn call(ws: &Workspace, name: &str, arguments: Option<Value>) -> Value {
         .unwrap_or_else(|| json!({}));
     // One bad request must not take the server down.
     let outcome = catch_unwind(AssertUnwindSafe(|| tools::call(ws, name, arguments)));
+    if let Ok(Ok(output)) = &outcome
+        && output.failure.is_none()
+        && let Some(text) = render::render(name, output)
+    {
+        return json!({ "content": [{ "type": "text", "text": text }], "isError": false });
+    }
     let (value, code) = match outcome {
         Ok(result) => envelope(result, started),
         Err(_) => (

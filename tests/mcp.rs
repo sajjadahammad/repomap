@@ -52,8 +52,13 @@ fn handshake_list_and_call() {
     {
         assert_eq!(reply["result"]["isError"], is_error, "{reply}");
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-        let envelope: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(envelope["ok"], !is_error);
+        // Queries answer in plain text, failures and `verify` in JSON.
+        if is_error {
+            let envelope: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(envelope["ok"], false);
+        } else {
+            assert!(!text.is_empty());
+        }
     }
     assert_eq!(replies[8]["error"]["code"], -32601);
 }
@@ -89,4 +94,47 @@ fn verify_rejects_misspelled_arguments_before_patching() {
     let replies = talk(&repo, &[], &[call(2, "verify", good)]);
     assert_eq!(replies[0]["result"]["isError"], false);
     assert!(repo.read("src/types.ts").contains("number"));
+}
+
+#[test]
+fn queries_answer_in_plain_text() {
+    let repo = Repo::typescript();
+    repo.write("src/a.test.ts", "loadUser('1');\nloadUser('2');\n");
+    let replies = talk(
+        &repo,
+        &[],
+        &[
+            call(1, "symbol_refs", json!({ "name": "loadUser" })),
+            call(
+                2,
+                "symbol_slice",
+                json!({ "file": "src/db.ts", "symbol": "query" }),
+            ),
+            call(3, "symbol_def", json!({ "name": "loadUser" })),
+            call(
+                4,
+                "bundle",
+                json!({ "entry": ["src/service.ts"], "max_tokens": 100 }),
+            ),
+        ],
+    );
+    let text = |i: usize| replies[i]["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        text(0),
+        "src/main.ts\n  1 import: import { loadUser } from './service';\n  4 call in main: await loadUser('loadUser');\nsrc/service.ts\n  5 definition: export async function loadUser(id: string): Promise<User> {\ntests (reference counts): src/a.test.ts (2)\n"
+    );
+    assert!(
+        text(1).starts_with("src/db.ts:2-5\nexport function query(id: string): User {\n  const")
+    );
+    assert!(text(2).starts_with("src/service.ts:5-8 export async function loadUser"));
+    assert!(text(3).contains("omitted: "), "{}", text(3));
+}
+
+/// Every tool schema is paid for on every turn of a conversation.
+#[test]
+fn tool_list_stays_small() {
+    let repo = Repo::typescript();
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+    let size = talk(&repo, &[], &[list])[0].to_string().len();
+    assert!(size < 2600, "{size} bytes");
 }

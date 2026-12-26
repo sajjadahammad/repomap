@@ -354,3 +354,22 @@ fn read_only_index_falls_back_to_memory() {
     assert_eq!(fresh.1, 0, "{}", fresh.0);
     assert_eq!(stale.1, 0, "{}", stale.0);
 }
+
+#[test]
+fn refs_name_the_innermost_function() {
+    let repo = Repo::new(&[
+        (
+            "src/a.ts",
+            "function hit() {}\nexport const hc = () => {\n  wrap(function inner() { [1].map(() => hit()) })\n  const local = () => hit()\n  hit()\n}\nclass A { run = () => { hit() } }\n",
+        ),
+        ("b.py", "def outer():\n    def nested():\n        hit()\n"),
+    ]);
+    let data = repo.ok(&["symbol", "refs", "hit"]);
+    let refs = data["files"]["src/a.ts"].as_array().unwrap();
+    let callers: Vec<_> = refs
+        .iter()
+        .map(|r| r["in"].as_str().unwrap_or("-"))
+        .collect();
+    assert_eq!(callers, ["-", "hc > inner", "hc > local", "hc", "A.run"]);
+    assert_eq!(data["files"]["b.py"][0]["in"], "outer > nested");
+}
