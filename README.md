@@ -6,13 +6,60 @@ compile?" with compact JSON instead of `grep`/`cat` loops.
 
 Languages: TypeScript, TSX, JavaScript, Rust, Python, Go.
 
-## Install
+## Quick start
+
+### 1. Install
+
+You need [Rust](https://rustup.rs) 1.90 or newer and a C compiler.
 
 ```sh
+git clone https://github.com/sajjadahammad/repomap.git
+cd repomap
 cargo install --path .
+ctxctl --version
 ```
 
-## Commands
+If the last command is not found, add `~/.cargo/bin` to your `PATH`. To update,
+run `git pull` and `cargo install --path .` again.
+
+### 2. Connect it to Claude Code
+
+Run this in the project you want to work on, not in this one:
+
+```sh
+cd ~/path/to/your-project
+claude mcp add ctxctl -- ctxctl mcp --root "$PWD"
+```
+
+Start a new Claude Code session there, type `/mcp` to check the connection, and
+ask as usual:
+
+- "Use ctxctl to give me an overview of this repo"
+- "Use ctxctl to find everything that calls `loadUser`"
+- "What could break if I change `src/db.ts`?"
+
+The `verify` tool edits files and runs commands. To leave it out, add
+`--read-only` to the end of the `claude mcp add` command. For other MCP clients
+and TypeScript, see [docs/integration.md](docs/integration.md).
+
+### 3. Or use it in the terminal
+
+| You want to | Command |
+| --- | --- |
+| See an overview of the code | `ctxctl map` |
+| Find where something is defined | `ctxctl symbol def loadUser` |
+| Find where it is used | `ctxctl symbol refs loadUser` |
+| Read just one function | `ctxctl symbol slice src/user.ts --symbol loadUser` |
+| Gather code for a task | `ctxctl bundle --query "fix login timeout"` |
+| See what a change could break | `ctxctl bundle --entry src/db.ts --include-dependents` |
+| Run a check and see only the errors | `ctxctl verify --cmd "npx tsc --noEmit"` |
+
+Output is JSON because it is meant for agents; pipe it through
+`python3 -m json.tool` to read it yourself. Run commands from the project's top
+folder: `ctxctl` only sees the folder it runs in. The first run creates a
+`.ctxctl/` folder, which git ignores and you can delete at any time.
+
+## Command reference
 
 | Command | Purpose |
 | --- | --- |
@@ -26,7 +73,6 @@ cargo install --path .
 | `ctxctl mcp [--read-only]` | Serve all of the above as MCP tools |
 
 Global flags: `--root <path>` (default `.`) and `--max-file-bytes <n>` (default 1 MiB).
-See [docs/integration.md](docs/integration.md) for Claude Code and TypeScript setup.
 
 ## Output contract
 
