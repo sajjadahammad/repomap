@@ -83,7 +83,7 @@ const cfg: Config = { a: 1 };
     assert_eq!(
         exported(&facts.symbols),
         [
-            "export const add = (x: number, y: number): number",
+            "export const add = (x: number, y: number): number =>",
             "export default class Foo extends Bar",
             "async load(id: string): Promise<User>",
             "export interface User",

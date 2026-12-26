@@ -167,6 +167,9 @@ pub fn run(ws: &Workspace, diff: Option<&str>, options: &VerifyOptions) -> Resul
         .filter(|t| !t.is_empty());
     let failure = (!result.success).then(|| {
         CtxError::ChecksFailed(match (result.timed_out, result.exit_code) {
+            _ if result.interrupted && applied.is_some() && !report.rolled_back => {
+                "interrupted before the command finished; the patch is still applied".into()
+            }
             _ if result.interrupted => "interrupted before the command finished".into(),
             (true, _) => format!("command timed out after {}s", options.timeout_secs),
             (_, Some(code)) => format!("command exited with code {code}"),

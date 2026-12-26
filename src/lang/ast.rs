@@ -61,9 +61,7 @@ impl<'s> Extractor<'s> {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let trimmed = joined
-            .trim_end_matches("=>")
-            .trim_end_matches(['{', ';', '=', ':', ' ']);
+        let trimmed = joined.trim_end_matches(['{', ';', '=', ':', ' ']);
         truncate(trimmed, MAX_SIGNATURE_CHARS)
     }
 

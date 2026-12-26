@@ -29,6 +29,9 @@ pub struct Report {
     pub warnings: usize,
 }
 
+/// Enough to see what differs without letting one snapshot fill the budget.
+const MAX_DIFF_LINES: usize = 12;
+
 macro_rules! pattern {
     ($name:ident, $re:expr) => {
         static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($re).unwrap());
@@ -87,6 +90,10 @@ pattern!(
     JEST_AT,
     r"^\s+at (?:.+ \()?(?P<file>[^\s()][^()]*?):(?P<line>\d+):(?P<col>\d+)\)?$"
 );
+// Header of the `-`/`+` diff that Jest and Vitest print
+pattern!(DIFF_HEADER, r"^[-+] (?:Expected|Received)(?:\s+[-+] \d+)?$");
+// Source excerpt below a failure: `  > 2 |   code`
+pattern!(CODE_FRAME, r"^\s*(?:> )?\d+\s*\| ?");
 // Task runners reporting that a command failed, which says nothing new.
 pattern!(
     RUNNER_SUMMARY,
@@ -167,7 +174,12 @@ pub fn parse(log: &str, root: &Path) -> Report {
             let at = block.iter().find_map(|l| VITEST_AT.captures(l));
             // The summary repeats each failure as a bare FAIL line.
             if let Some(message) = message {
-                sink.add(&c, at.as_ref(), message.to_string());
+                let mut message = vec![message.to_string()];
+                // Vitest abbreviates long values, so only the diff has them.
+                if message[0].contains('…') {
+                    message.extend(diff(block));
+                }
+                sink.add(&c, at.as_ref(), message.join("\n"));
             }
         } else if let Some(c) = ESLINT.captures(line).filter(|_| eslint_file.is_some()) {
             let mut d = sink.build(&c, None, text(&c, "msg").unwrap_or_default());
@@ -185,12 +197,35 @@ pub fn parse(log: &str, root: &Path) -> Report {
     sink.report
 }
 
+/// Changed lines of an expected/received diff, without its unchanged context.
+fn diff(block: &[&str]) -> Vec<String> {
+    let mut changes: Vec<String> = block
+        .iter()
+        .take_while(|l| !CODE_FRAME.is_match(l) && !JEST_AT.is_match(l) && !VITEST_AT.is_match(l))
+        .map(|l| l.trim())
+        .skip_while(|l| !DIFF_HEADER.is_match(l))
+        .filter(|l| l.starts_with(['-', '+']) && !DIFF_HEADER.is_match(l))
+        .map(|l| format!("{} {}", &l[..1], l[1..].trim()))
+        .collect();
+    if changes.len() > MAX_DIFF_LINES {
+        let more = changes.len() - MAX_DIFF_LINES;
+        changes.truncate(MAX_DIFF_LINES);
+        changes.push(format!("({more} more changed lines)"));
+    }
+    if !changes.is_empty() {
+        changes.insert(0, "- expected, + received:".into());
+    }
+    changes
+}
+
 /// Message, expectation, and the stack frame nearest to the test.
 fn jest_failure(sink: &Sink, file: &str, case: &Captures, block: &[&str]) -> Diagnostic {
     let trimmed = || block.iter().map(|l| l.trim()).filter(|l| !l.is_empty());
-    let mut message: Vec<&str> = trimmed().take(1).collect();
+    let mut message: Vec<String> = trimmed().take(1).map(String::from).collect();
     let details = trimmed().skip(1);
-    message.extend(details.filter(|l| l.starts_with("Expected") || l.starts_with("Received")));
+    let values = details.filter(|l| l.starts_with("Expected") || l.starts_with("Received"));
+    message.extend(values.map(String::from));
+    message.extend(diff(block));
     let frames: Vec<Diagnostic> = block
         .iter()
         .filter_map(|l| JEST_AT.captures(l))
@@ -320,6 +355,23 @@ mod tests {
                 "src/a.test.ts:9:13 math › subs boom",
             ]
         );
+    }
+
+    #[test]
+    fn object_diffs_are_kept() {
+        let jest = "FAIL a.test.js\n  ● subs\n\n    expect(received).toEqual(expected) // deep equality\n\n    - Expected  - 1\n    + Received  + 1\n\n      Object {\n    -   \"a\": 2,\n    +   \"a\": 1,\n      }\n\n    > 4 | - x\n\n      at Object.toEqual (a.test.js:4:22)\n";
+        assert_eq!(
+            errors(jest),
+            [
+                "a.test.js:4:22 subs expect(received).toEqual(expected) // deep equality\n- expected, + received:\n- \"a\": 2,\n+ \"a\": 1,"
+            ]
+        );
+        let long = "    + 1\n".repeat(20);
+        let block = format!("    - Expected\n    + Received\n\n{long}");
+        let lines = diff(&block.lines().collect::<Vec<_>>());
+        assert_eq!(lines.len(), MAX_DIFF_LINES + 2);
+        assert_eq!(lines.last().unwrap(), "(8 more changed lines)");
+        assert!(diff(&["- a list item in a message"]).is_empty());
     }
 
     #[test]
